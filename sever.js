@@ -341,9 +341,10 @@ app.post('/change-password', async (req, res) => {
 
         // ตรวจสอบว่า OTP ผ่านแล้ว
         const check = await db.query(
-            `SELECT * FROM users
-             WHERE email=$1
-             AND otp_code='VERIFIED'`,
+            `SELECT *
+             FROM users
+             WHERE email = $1
+             AND otp_code = 'VERIFIED'`,
             [email]
         );
 
@@ -358,10 +359,10 @@ app.post('/change-password', async (req, res) => {
 
         await db.query(
             `UPDATE users
-             SET password_hash=$1,
-                 otp_code=NULL,
-                 otp_expire=NULL
-             WHERE email=$2`,
+             SET password_hash = $1,
+                 otp_code = NULL,
+                 otp_expire = NULL
+             WHERE email = $2`,
             [hash, email]
         );
 
@@ -371,6 +372,7 @@ app.post('/change-password', async (req, res) => {
         });
 
     } catch (err) {
+        console.log(err);
         res.json({
             success: false,
             message: err.message
