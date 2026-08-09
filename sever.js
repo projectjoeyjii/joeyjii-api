@@ -283,22 +283,26 @@ app.post('/forgot-password', async (req, res) => {
     }
 });
 
-// ======================
-// verify-otp
-// ======================
 app.post('/verify-otp', async (req, res) => {
     try {
+        let { email, otp } = req.body;
 
-        const { email, otp } = req.body;
+        email = email.trim().toLowerCase();
+        otp = otp.trim();
+
+        console.log("Email:", JSON.stringify(email));
+        console.log("OTP:", JSON.stringify(otp));
 
         const result = await db.query(
             `SELECT *
              FROM users
-             WHERE email=$1
-             AND otp_code=$2
+             WHERE email = $1
+             AND otp_code = $2
              AND otp_expire > NOW()`,
             [email, otp]
         );
+
+        console.log("Rows:", result.rows);
 
         if (result.rows.length === 0) {
             return res.json({
@@ -320,12 +324,11 @@ app.post('/verify-otp', async (req, res) => {
         });
 
     } catch (err) {
-
+        console.error(err);
         res.json({
             success: false,
             message: err.message
         });
-
     }
 });
 
