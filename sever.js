@@ -17,24 +17,18 @@ console.log(process.env.SMTP_PASS ? "SMTP PASS OK" : "SMTP PASS MISSING");
 const dns = require("dns");
 const net = require("net");
 
-app.get("/smtp-test", (req, res) => {
-    const socket = net.connect(587, "smtp-relay.brevo.com");
-
-    socket.setTimeout(5000);
-
-    socket.on("connect", () => {
-        res.send("SMTP Connected");
-        socket.destroy();
-    });
-
-    socket.on("timeout", () => {
-        res.send("Timeout");
-        socket.destroy();
-    });
-
-    socket.on("error", (err) => {
-        res.json(err);
-    });
+app.get("/smtp-test", async (req, res) => {
+    try {
+        await transporter.verify();
+        res.json({ ok: true });
+    } catch (e) {
+        res.json({
+            ok: false,
+            code: e.code,
+            response: e.response,
+            message: e.message
+        });
+    }
 });
 
 app.get("/test-dns", (req, res) => {
