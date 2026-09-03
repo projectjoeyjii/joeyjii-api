@@ -1,4 +1,4 @@
-const express = require('express');
+ï»¿const express = require('express');
 const { Pool } = require('pg');
 const bcrypt = require('bcrypt');
 const cors = require('cors');
@@ -72,7 +72,7 @@ const db = new Pool({
     }
 });
 
-// ·´ÊÍº¡ÒÃàª×èÍÁµèÍ
+// à¸—à¸”à¸ªà¸­à¸šà¸à¸²à¸£à¹€à¸Šà¸·à¹ˆà¸­à¸¡à¸•à¹ˆà¸­
 (async () => {
     try {
         const result = await db.query('SELECT NOW()');
@@ -339,7 +339,7 @@ app.post('/change-password', async (req, res) => {
     try {
         const { email, password } = req.body;
 
-        // µÃÇ¨ÊÍºÇèÒ OTP ¼èÒ¹áÅéÇ
+        // à¸•à¸£à¸§à¸ˆà¸ªà¸­à¸šà¸§à¹ˆà¸² OTP à¸œà¹ˆà¸²à¸™à¹à¸¥à¹‰à¸§
         const check = await db.query(
             `SELECT *
              FROM users
@@ -387,4 +387,395 @@ const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
     console.log(`Server Running Port ${PORT}`);
+});
+
+// ======================
+// Gacha + Character Upgrade
+// ======================
+function pickWeighted(rows) {
+    const total = rows.reduce((sum, row) => sum + Number(row.drop_rate || 0), 0);
+    if (total <= 0) return null;
+    let roll = Math.random() * total;
+    for (const row of rows) {
+        roll -= Number(row.drop_rate || 0);
+        if (roll <= 0) return row;
+    }
+    return rows[rows.length - 1];
+}
+
+async function getGachaLogLabels(client) {
+    const q = await client.query(
+        `SELECT e.enumlabel FROM pg_attribute a
+         JOIN pg_class c ON c.oid=a.attrelid
+         JOIN pg_type t ON t.oid=a.atttypid
+         JOIN pg_enum e ON e.enumtypid=t.oid
+         WHERE c.relname='gacha_logs' AND a.attname='result'
+         ORDER BY e.enumsortorder`
+    );
+    const labels = q.rows.map(r => r.enumlabel);
+    if (!labels.length) throw new Error('gacha_logs.result enum has no values');
+    return {
+        normal: labels.find(x => /new|normal|success|obtained/i.test(x)) || labels[0],
+        duplicate: labels.find(x => /duplicate|dupe|repeat/i.test(x)) || labels[0]
+    };
+}
+
+app.post('/gacha/roll', async (req, res) => {
+    const client = await db.connect();
+    try {
+        const { user_id, banner_id, gachaType, amount } = req.body;
+        const userId = Number(user_id);
+        const bannerId = Number(banner_id);
+        const count = Number(amount);
+        if (!Number.isInteger(userId) || !Number.isInteger(bannerId) || ![1, 10].includes(count)) {
+            return res.status(400).json({ success: false, message: 'Invalid Gacha request' });
+        }
+        if (gachaType !== 'character') {
+            return res.status(400).json({ success: false, message: 'Spirit Gacha will be enabled after the Spirit tables are created.' });
+        }
+
+        const cost = count === 1 ? 100 : 1000;
+        await client.query('BEGIN');
+        const userQ = await client.query(
+            'SELECT user_id, username, coin, gem, level FROM users WHERE user_id=$1 FOR UPDATE',
+            [userId]
+        );
+        if (!userQ.rows.length) throw new Error('User not found');
+        const user = userQ.rows[0];
+        if (Number(user.gem) < cost) throw new Error('Not enough Gem');
+
+        const bannerQ = await client.query(
+            'SELECT banner_id, banner_name, is_active FROM gacha_banners WHERE banner_id=$1',
+            [bannerId]
+        );
+        if (!bannerQ.rows.length || !bannerQ.rows[0].is_active) throw new Error('Gacha banner is not active');
+
+        const poolQ = await client.query(`
+            SELECT gbc.character_id, gbc.drop_rate, c.name, c.rarity
+            FROM gacha_banner_characters gbc
+            JOIN characters c ON c.character_id=gbc.character_id
+            WHERE gbc.banner_id=$1 AND COALESCE(gbc.drop_rate,0)>0
+        `, [bannerId]);
+        if (!poolQ.rows.length) throw new Error('Gacha banner has no characters');
+
+        const labels = await getGachaLogLabels(client);
+        const results = [];
+        let duplicateCoins = 0;
+        const upgraded = [];
+
+        for (let i = 0; i < count; i++) {
+            const picked = pickWeighted(poolQ.rows);
+            if (!picked) throw new Error('Invalid drop rates');
+
+            const ownedQ = await client.query(`
+                SELECT user_character_id, level
+                FROM user_characters
+                WHERE user_id=$1 AND character_id=$2
+                LIMIT 1
+                FOR UPDATE
+            `, [userId, picked.character_id]);
+
+            let isDuplicate = false;
+            let upgradedFrom = null;
+            let upgradedTo = null;
+            let duplicateCoinReward = 0;
+
+            if (!ownedQ.rows.length) {
+                await client.query(`
+                    INSERT INTO user_characters
+                    (user_id, character_id, level, exp, star, is_equipped)
+                    VALUES ($1,$2,1,0,1,false)
+                `, [userId, picked.character_id]);
+            } else {
+                isDuplicate = true;
+                const oldLevel = Number(ownedQ.rows[0].level || 1);
+                if (oldLevel < 8) {
+                    upgradedFrom = oldLevel;
+                    upgradedTo = oldLevel + 1;
+                    await client.query(
+                        'UPDATE user_characters SET level=$1 WHERE user_character_id=$2',
+                        [upgradedTo, ownedQ.rows[0].user_character_id]
+                    );
+                    upgraded.push({ character_id: picked.character_id, from_level: upgradedFrom, to_level: upgradedTo });
+                } else {
+                    duplicateCoinReward = 1000;
+                    duplicateCoins += 1000;
+                }
+            }
+
+            const logLabel = isDuplicate ? labels.duplicate : labels.normal;
+            await client.query(
+                'INSERT INTO gacha_logs (user_id, character_id, result) VALUES ($1,$2,$3)',
+                [userId, picked.character_id, logLabel]
+            );
+
+            results.push({
+                character_id: picked.character_id,
+                name: picked.name,
+                rarity: picked.rarity,
+                isDuplicate,
+                upgradedFrom,
+                upgradedTo,
+                duplicateCoinReward
+            });
+        }
+
+        await client.query(
+            'UPDATE users SET gem=gem-$1, coin=coin+$2 WHERE user_id=$3',
+            [cost, duplicateCoins, userId]
+        );
+        const updatedQ = await client.query(
+            'SELECT user_id, username, coin, gem, level FROM users WHERE user_id=$1',
+            [userId]
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, message: 'Gacha Success', user: updatedQ.rows[0], results });
+    } catch (err) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('Gacha Error:', err);
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/character/upgrade', async (req, res) => {
+    const client = await db.connect();
+    try {
+        const userId = Number(req.body.user_id);
+        const characterId = Number(req.body.character_id);
+        if (!Number.isInteger(userId) || !Number.isInteger(characterId)) {
+            return res.status(400).json({ success: false, message: 'Invalid upgrade request' });
+        }
+
+        await client.query('BEGIN');
+        const userQ = await client.query(
+            'SELECT user_id, username, coin, gem FROM users WHERE user_id=$1 FOR UPDATE',
+            [userId]
+        );
+        if (!userQ.rows.length) throw new Error('User not found');
+        const user = userQ.rows[0];
+
+        const charQ = await client.query(`
+            SELECT uc.user_character_id, uc.level, c.character_id, c.name, c.rarity
+            FROM user_characters uc
+            JOIN characters c ON c.character_id=uc.character_id
+            WHERE uc.user_id=$1 AND uc.character_id=$2
+            LIMIT 1
+            FOR UPDATE
+        `, [userId, characterId]);
+        if (!charQ.rows.length) throw new Error('Character is not unlocked');
+
+        const currentLevel = Number(charQ.rows[0].level || 1);
+        if (currentLevel >= 8) throw new Error('Character is already Level 8');
+        const costQ = await client.query(
+            'SELECT coin_cost FROM character_upgrade_levels WHERE level=$1',
+            [currentLevel]
+        );
+        if (!costQ.rows.length) throw new Error('Upgrade cost is not configured');
+        const cost = Number(costQ.rows[0].coin_cost);
+        if (Number(user.coin) < cost) throw new Error('Not enough Coin');
+
+        const newLevel = currentLevel + 1;
+        await client.query(
+            'UPDATE user_characters SET level=$1 WHERE user_character_id=$2',
+            [newLevel, charQ.rows[0].user_character_id]
+        );
+        await client.query(
+            'UPDATE users SET coin=coin-$1 WHERE user_id=$2',
+            [cost, userId]
+        );
+
+        const hpQ = await client.query(`
+            SELECT max_hp
+            FROM character_hp_levels
+            WHERE rarity=$1 AND level=$2
+        `, [charQ.rows[0].rarity, newLevel]);
+        if (!hpQ.rows.length) throw new Error('HP balance is not configured');
+
+        const skillQ = await client.query(`
+            SELECT cs.skill_id, s.name, s.type, s.effect_type, s.description,
+                   sul.effect_value
+            FROM character_skills cs
+            JOIN skills s ON s.skill_id=cs.skill_id
+            LEFT JOIN skill_upgrade_levels sul
+              ON sul.skill_id=cs.skill_id AND sul.level=$2
+            WHERE cs.character_id=$1
+            ORDER BY cs.skill_id
+        `, [characterId, newLevel]);
+
+        const updatedUserQ = await client.query(
+            'SELECT user_id, username, coin, gem FROM users WHERE user_id=$1',
+            [userId]
+        );
+        await client.query('COMMIT');
+        return res.json({
+            success: true,
+            message: 'Character Upgrade Success',
+            user: updatedUserQ.rows[0],
+            character: {
+                character_id: characterId,
+                name: charQ.rows[0].name,
+                rarity: charQ.rows[0].rarity,
+                level: newLevel,
+                max_hp: Number(hpQ.rows[0].max_hp),
+                speed_level_scaling: false,
+                skills: skillQ.rows
+            },
+            upgrade: { from_level: currentLevel, to_level: newLevel, coin_cost: cost }
+        });
+    } catch (err) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('Character Upgrade Error:', err);
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/run/submit', async (req, res) => {
+    const client = await db.connect();
+    try {
+        const userId = Number(req.body.user_id);
+        const score = Number(req.body.score);
+        const surviveTime = Number(req.body.survive_time);
+        const characterId = Number(req.body.character_id);
+        const spiritId = req.body.spirit_id == null ? null : Number(req.body.spirit_id);
+        if (!Number.isInteger(userId) || !Number.isInteger(score) || score < 0 ||
+            !Number.isFinite(surviveTime) || surviveTime < 0 || !Number.isInteger(characterId)) {
+            return res.status(400).json({ success: false, message: 'Invalid run submission' });
+        }
+        if (surviveTime > 86400) return res.status(400).json({ success: false, message: 'Invalid survive time' });
+
+        await client.query('BEGIN');
+        const userQ = await client.query('SELECT user_id, coin, best_score FROM users WHERE user_id=$1 FOR UPDATE', [userId]);
+        if (!userQ.rows.length) throw new Error('User not found');
+        const charQ = await client.query('SELECT character_id FROM characters WHERE character_id=$1', [characterId]);
+        if (!charQ.rows.length) throw new Error('Character not found');
+        const ownedQ = await client.query('SELECT 1 FROM user_characters WHERE user_id=$1 AND character_id=$2 LIMIT 1', [userId, characterId]);
+        if (!ownedQ.rows.length) throw new Error('Character is not unlocked');
+
+        // Server awards currency. The client never sends coin_earned.
+        const coinEarned = Math.ceil(score / 3);
+        await client.query(`INSERT INTO runs (user_id, score, survive_time, character_id, spirit_id, coin_earned)
+            VALUES ($1,$2,$3,$4,$5,$6)`, [userId, score, surviveTime, characterId, spiritId, coinEarned]);
+        const bestScore = Math.max(Number(userQ.rows[0].best_score || 0), score);
+        await client.query('UPDATE users SET coin=coin+$1, best_score=$2 WHERE user_id=$3', [coinEarned, bestScore, userId]);
+
+        // Keep one current best entry for this user when the table supports the standard schema.
+        await client.query(`DELETE FROM leaderboard WHERE user_id=$1`, [userId]);
+        await client.query(`INSERT INTO leaderboard (user_id, score, survive_time, character_id)
+            VALUES ($1,$2,$3,$4)`, [userId, score, surviveTime, characterId]);
+
+        const rankQ = await client.query(`SELECT COUNT(*) + 1 AS rank FROM leaderboard WHERE score > $1`, [score]);
+        const updatedQ = await client.query('SELECT user_id, coin, best_score FROM users WHERE user_id=$1', [userId]);
+        await client.query('COMMIT');
+        return res.json({ success: true, score, survive_time: surviveTime, coin_earned: coinEarned,
+            best_score: Number(updatedQ.rows[0].best_score || 0), rank: Number(rankQ.rows[0].rank), user: updatedQ.rows[0] });
+    } catch (err) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('Run Submit Error:', err);
+        return res.status(400).json({ success: false, message: err.message });
+    } finally { client.release(); }
+});
+
+app.get('/leaderboard', async (req, res) => {
+    try {
+        const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+        const q = await db.query(`SELECT l.user_id, u.username, l.score, l.survive_time, l.character_id,
+            c.name AS character_name, ROW_NUMBER() OVER (ORDER BY l.score DESC, l.created_at ASC) AS rank
+            FROM leaderboard l JOIN users u ON u.user_id=l.user_id
+            LEFT JOIN characters c ON c.character_id=l.character_id
+            ORDER BY l.score DESC, l.created_at ASC LIMIT $1`, [limit]);
+        return res.json({ success: true, leaderboard: q.rows });
+    } catch (err) {
+        console.error('Leaderboard Error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.get('/characters/:userId', async (req, res) => {
+    try {
+        const userId = Number(req.params.userId);
+        if (!Number.isInteger(userId)) return res.status(400).json({ success: false, message: 'Invalid user ID' });
+        const q = await db.query(`
+            SELECT c.character_id, c.name, c.rarity, c.base_hp, c.base_speed,
+                   uc.user_character_id, COALESCE(uc.level, 0) AS level,
+                   COALESCE(uc.exp, 0) AS exp, COALESCE(uc.star, 1) AS star,
+                   COALESCE(uc.is_equipped, false) AS is_equipped,
+                   CASE WHEN uc.user_character_id IS NULL THEN false ELSE true END AS unlocked
+            FROM characters c
+            LEFT JOIN user_characters uc
+              ON uc.character_id=c.character_id AND uc.user_id=$1
+            ORDER BY c.character_id
+        `, [userId]);
+        return res.json({ success: true, characters: q.rows });
+    } catch (err) {
+        console.error('Characters Error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// ======================
+// Character State (server-authoritative)
+// ======================
+app.get('/character/state/:userId/:characterId', async (req, res) => {
+    try {
+        const userId = Number(req.params.userId);
+        const characterId = Number(req.params.characterId);
+        if (!Number.isInteger(userId) || !Number.isInteger(characterId)) {
+            return res.status(400).json({ success: false, message: 'Invalid character state request' });
+        }
+
+        const q = await db.query(`
+            SELECT c.character_id, c.name, c.rarity, c.base_hp, c.base_speed,
+                   uc.level,
+                   hp.max_hp,
+                   cs.skill_id, s.name AS skill_name, s.type, s.effect_type,
+                   s.description, COALESCE(sul.effect_value, s.effect_value) AS effect_value
+            FROM user_characters uc
+            JOIN characters c ON c.character_id=uc.character_id
+            LEFT JOIN character_hp_levels hp
+              ON hp.rarity=c.rarity AND hp.level=uc.level
+            LEFT JOIN character_skills cs
+              ON cs.character_id=c.character_id
+            LEFT JOIN skills s
+              ON s.skill_id=cs.skill_id
+            LEFT JOIN skill_upgrade_levels sul
+              ON sul.skill_id=cs.skill_id AND sul.level=uc.level
+            WHERE uc.user_id=$1 AND uc.character_id=$2
+            ORDER BY cs.skill_id
+        `, [userId, characterId]);
+
+        if (!q.rows.length) {
+            return res.status(404).json({ success: false, message: 'Character is not unlocked' });
+        }
+
+        const first = q.rows[0];
+        const skills = q.rows.filter(r => r.skill_id != null).map(r => ({
+            skill_id: Number(r.skill_id),
+            name: r.skill_name,
+            type: r.type,
+            effect_type: r.effect_type,
+            description: r.description,
+            effect_value: Number(r.effect_value)
+        }));
+
+        return res.json({
+            success: true,
+            character: {
+                character_id: Number(first.character_id),
+                name: first.name,
+                rarity: first.rarity,
+                level: Number(first.level),
+                max_hp: Number(first.max_hp || first.base_hp || 100),
+                base_speed: Number(first.base_speed || 1),
+                speed_level_scaling: false,
+                skills
+            }
+        });
+    } catch (err) {
+        console.error('Character State Error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
 });
