@@ -117,9 +117,21 @@ app.post('/register', async (req, res) => {
 
         const hash = await bcrypt.hash(password, 10);
 
-        await db.query(
-            'INSERT INTO users (username, email, password_hash, coin, gem, xp, level) VALUES ($1, $2, $3, 0, 0, 0, 1)',
+        const newUser = await db.query(
+            'INSERT INTO users (username, email, password_hash, coin, gem, xp, level) VALUES ($1, $2, $3, 0, 0, 0, 1) RETURNING user_id',
             [username, email, hash]
+        );
+
+        // Every new user starts with Miguel (character_id = 1).
+        await db.query(
+            `INSERT INTO user_characters
+             (user_id, character_id, level, exp, star, is_equipped)
+             SELECT $1, 1, 1, 0, 1, true
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM user_characters
+                 WHERE user_id = $1 AND character_id = 1
+             )`,
+            [newUser.rows[0].user_id]
         );
 
         res.json({
