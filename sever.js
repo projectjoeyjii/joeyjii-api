@@ -641,7 +641,13 @@ app.post('/run/submit', async (req, res) => {
         const score = Number(req.body.score);
         const surviveTime = Number(req.body.survive_time);
         const characterId = Number(req.body.character_id);
-        const spiritId = req.body.spirit_id == null || Number(req.body.spirit_id) <= 0 ? null : Number(req.body.spirit_id);
+        // Spirit is optional. Empty, null, 0, or invalid values mean "no Spirit".
+        const rawSpiritId = req.body.spirit_id;
+        const parsedSpiritId = Number(rawSpiritId);
+        const spiritId = rawSpiritId == null || rawSpiritId === '' || !Number.isInteger(parsedSpiritId) || parsedSpiritId <= 0
+            ? null
+            : parsedSpiritId;
+        console.log('[RUN SUBMIT] user=%s character=%s spirit=%s', userId, characterId, spiritId);
         if (!Number.isInteger(userId) || !Number.isInteger(score) || score < 0 ||
             !Number.isFinite(surviveTime) || surviveTime < 0 || !Number.isInteger(characterId)) {
             return res.status(400).json({ success: false, message: 'Invalid run submission' });
