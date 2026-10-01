@@ -1,4 +1,5 @@
 -- Run submission support
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS xp integer NOT NULL DEFAULT 0;
 ALTER TABLE public.runs ADD COLUMN IF NOT EXISTS user_id integer;
 ALTER TABLE public.runs ADD COLUMN IF NOT EXISTS score integer;
 ALTER TABLE public.runs ADD COLUMN IF NOT EXISTS survive_time real;

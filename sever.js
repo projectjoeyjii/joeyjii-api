@@ -118,7 +118,7 @@ app.post('/register', async (req, res) => {
         const hash = await bcrypt.hash(password, 10);
 
         await db.query(
-            'INSERT INTO users (username, email, password_hash, coin, gem, level) VALUES ($1, $2, $3, 0, 0, 1)',
+            'INSERT INTO users (username, email, password_hash, coin, gem, xp, level) VALUES ($1, $2, $3, 0, 0, 0, 1)',
             [username, email, hash]
         );
 
@@ -176,6 +176,7 @@ app.post('/login', async (req, res) => {
             username: user.username,
             coin: user.coin,
             gem: user.gem,
+            xp: Number(user.xp || 0),
             level: user.level
         });
 
@@ -195,7 +196,7 @@ app.post('/login', async (req, res) => {
 app.get('/player/:id', async (req, res) => {
     try {
         const result = await db.query(
-            'SELECT user_id, username, coin, gem, level FROM users WHERE user_id = $1',
+            'SELECT user_id, username, coin, gem, xp, level FROM users WHERE user_id = $1',
             [req.params.id]
         );
 
@@ -640,7 +641,7 @@ app.post('/run/submit', async (req, res) => {
         const score = Number(req.body.score);
         const surviveTime = Number(req.body.survive_time);
         const characterId = Number(req.body.character_id);
-        const spiritId = req.body.spirit_id == null ? null : Number(req.body.spirit_id);
+        const spiritId = req.body.spirit_id == null || Number(req.body.spirit_id) <= 0 ? null : Number(req.body.spirit_id);
         if (!Number.isInteger(userId) || !Number.isInteger(score) || score < 0 ||
             !Number.isFinite(surviveTime) || surviveTime < 0 || !Number.isInteger(characterId)) {
             return res.status(400).json({ success: false, message: 'Invalid run submission' });
@@ -648,29 +649,37 @@ app.post('/run/submit', async (req, res) => {
         if (surviveTime > 86400) return res.status(400).json({ success: false, message: 'Invalid survive time' });
 
         await client.query('BEGIN');
-        const userQ = await client.query('SELECT user_id, coin, best_score FROM users WHERE user_id=$1 FOR UPDATE', [userId]);
+        const userQ = await client.query('SELECT user_id, coin, best_score, COALESCE(xp, 0) AS xp FROM users WHERE user_id=$1 FOR UPDATE', [userId]);
         if (!userQ.rows.length) throw new Error('User not found');
         const charQ = await client.query('SELECT character_id FROM characters WHERE character_id=$1', [characterId]);
         if (!charQ.rows.length) throw new Error('Character not found');
         const ownedQ = await client.query('SELECT 1 FROM user_characters WHERE user_id=$1 AND character_id=$2 LIMIT 1', [userId, characterId]);
         if (!ownedQ.rows.length) throw new Error('Character is not unlocked');
 
-        // Server awards currency. The client never sends coin_earned.
-        const coinEarned = Math.ceil(score / 3);
+        // Server-authoritative rewards:
+        // Score = survive time (seconds) * 10
+        // Coin = floor(Score / 15)
+        // Player XP = floor(Score / 5)
+        const calculatedScore = Math.floor(surviveTime * 10);
+        if (score !== calculatedScore) throw new Error('Score does not match survive time');
+        const coinEarned = Math.floor(calculatedScore / 15);
+        const xpEarned = Math.floor(calculatedScore / 5);
         await client.query(`INSERT INTO runs (user_id, score, survive_time, character_id, spirit_id, coin_earned)
-            VALUES ($1,$2,$3,$4,$5,$6)`, [userId, score, surviveTime, characterId, spiritId, coinEarned]);
-        const bestScore = Math.max(Number(userQ.rows[0].best_score || 0), score);
-        await client.query('UPDATE users SET coin=coin+$1, best_score=$2 WHERE user_id=$3', [coinEarned, bestScore, userId]);
+            VALUES ($1,$2,$3,$4,$5,$6)`, [userId, calculatedScore, surviveTime, characterId, spiritId, coinEarned]);
+        const bestScore = Math.max(Number(userQ.rows[0].best_score || 0), calculatedScore);
+        const newXp = Number(userQ.rows[0].xp || 0) + xpEarned;
+        await client.query('UPDATE users SET coin=coin+$1, xp=$2, best_score=$3 WHERE user_id=$4', [coinEarned, newXp, bestScore, userId]);
 
         // Keep one current best entry for this user when the table supports the standard schema.
         await client.query(`DELETE FROM leaderboard WHERE user_id=$1`, [userId]);
         await client.query(`INSERT INTO leaderboard (user_id, score, survive_time, character_id)
-            VALUES ($1,$2,$3,$4)`, [userId, score, surviveTime, characterId]);
+            VALUES ($1,$2,$3,$4)`, [userId, calculatedScore, surviveTime, characterId]);
 
-        const rankQ = await client.query(`SELECT COUNT(*) + 1 AS rank FROM leaderboard WHERE score > $1`, [score]);
-        const updatedQ = await client.query('SELECT user_id, coin, best_score FROM users WHERE user_id=$1', [userId]);
+        const rankQ = await client.query(`SELECT COUNT(*) + 1 AS rank FROM leaderboard WHERE score > $1`, [calculatedScore]);
+        const updatedQ = await client.query('SELECT user_id, coin, xp, best_score FROM users WHERE user_id=$1', [userId]);
         await client.query('COMMIT');
-        return res.json({ success: true, score, survive_time: surviveTime, coin_earned: coinEarned,
+        return res.json({ success: true, score: calculatedScore, survive_time: surviveTime,
+            coin_earned: coinEarned, xp_earned: xpEarned,
             best_score: Number(updatedQ.rows[0].best_score || 0), rank: Number(rankQ.rows[0].rank), user: updatedQ.rows[0] });
     } catch (err) {
         try { await client.query('ROLLBACK'); } catch (_) {}
